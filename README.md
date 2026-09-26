@@ -1,5 +1,7 @@
 # Inventory
 
+[![CI](https://github.com/farukbey09/inventory-example-app/actions/workflows/ci.yml/badge.svg)](https://github.com/farukbey09/inventory-example-app/actions/workflows/ci.yml)
+
 A small inventory system in Go: three services, a React frontend, and enough
 production plumbing to be worth reading — graceful shutdown, structured logs,
 Kubernetes probes, correlation ids across service boundaries, race-free stock
@@ -214,6 +216,20 @@ Copy `.env.example` to `.env` to override the Compose defaults.
 
 `JWT_SECRET` is shared by auth-service (which signs) and product-service (which
 verifies). In Kubernetes it comes from Vault instead.
+
+## Continuous integration
+
+Every push runs four jobs in parallel: the Go modules (`gofmt`, `go vet`, tests,
+and the race detector), the frontend build (which type-checks first), the Helm
+chart (lint and render), and a container build of all four images.
+
+Nothing is path-filtered. The services share no code, but they do share
+contracts — auth-service parses user-service's responses, and product-service
+must agree with auth-service on the token claims — and a path filter sees which
+files changed, not which contract broke.
+
+Images are published to `ghcr.io` only for tagged releases; a per-commit image
+would have nothing consuming it.
 
 ## Further reading
 

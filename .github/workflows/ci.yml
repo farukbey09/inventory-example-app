@@ -1,0 +1,137 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+# A new push to the same branch cancels the run already in flight: no point
+# finishing a build for a commit that has been replaced.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Every module is tested on every push, with no path filtering. The services do
+  # not share code, but they do share contracts — auth-service parses
+  # user-service's responses, and product-service must agree with auth-service on
+  # the token claims. A filter sees which files changed, not which contract
+  # broke, so it would skip exactly the test that should have caught it.
+  go:
+    name: go (${{ matrix.module }})
+    runs-on: ubuntu-latest
+    strategy:
+      # One failing module should not hide the state of the others.
+      fail-fast: false
+      matrix:
+        module:
+          - server/user-service
+          - server/auth-service
+          - server/product-service
+          - plugins/vault-plugin-secrets-apikey
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          # Read the version from go.mod rather than pinning it in two places.
+          go-version-file: ${{ matrix.module }}/go.mod
+          cache-dependency-path: ${{ matrix.module }}/go.sum
+
+      - name: Format, vet and test
+        working-directory: ${{ matrix.module }}
+        run: make check
+
+      - name: Test under the race detector
+        working-directory: ${{ matrix.module }}
+        run: go test -race -count=1 ./...
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - run: npm ci
+        working-directory: web
+
+      # `npm run build` runs tsc --noEmit first, so a type error fails here.
+      - run: npm run build
+        working-directory: web
+
+  helm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/setup-helm@v4
+
+      - run: helm lint deploy/helm/inventory
+
+      # Rendering catches template errors that lint does not.
+      - run: helm template inventory deploy/helm/inventory > /dev/null
+
+  # Builds every image on every push, which is what catches a Dockerfile that
+  # only works on the machine it was written on. Images are published only for
+  # tagged releases — there is nothing consuming a per-commit image.
+  docker:
+    name: docker (${{ matrix.image }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # What lets GITHUB_TOKEN push to ghcr.io; no registry secret is needed.
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: user-service
+            context: server/user-service
+          - image: auth-service
+            context: server/auth-service
+          - image: product-service
+            context: server/product-service
+          - image: web
+            context: web
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to ghcr.io
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}/${{ matrix.image }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,format=long
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # Layer cache lives in the Actions cache, so an unchanged dependency
+          # layer is not rebuilt on every run.
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,scope=${{ matrix.image }},mode=max
