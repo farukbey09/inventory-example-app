@@ -219,17 +219,29 @@ verifies). In Kubernetes it comes from Vault instead.
 
 ## Continuous integration
 
-Every push runs four jobs in parallel: the Go modules (`gofmt`, `go vet`, tests,
-and the race detector), the frontend build (which type-checks first), the Helm
-chart (lint and render), and a container build of all four images.
+Three jobs, in order:
 
-Nothing is path-filtered. The services share no code, but they do share
-contracts — auth-service parses user-service's responses, and product-service
-must agree with auth-service on the token claims — and a path filter sees which
-files changed, not which contract broke.
+```
+go   ──┐
+       ├──▶  package
+web  ──┘
+```
 
-Images are published to `ghcr.io` only for tagged releases; a per-commit image
-would have nothing consuming it.
+**go** checks every module in turn — `gofmt`, `go vet`, `go build`, and the tests
+under the race detector — by running the same `make check` used locally, so a
+green pipeline and a green laptop mean the same thing.
+
+**web** installs from the lockfile and builds, which type-checks first.
+
+**package** runs only if both passed: it lints and renders the Helm chart, then
+builds all four images. Building an image from a commit whose tests failed would
+produce an artefact nobody should use. Images are pushed to `ghcr.io` only for
+`v*` tags — nothing consumes a per-commit image.
+
+Nothing is path-filtered. The services share no code but do share contracts:
+auth-service parses user-service's responses, and product-service must agree with
+auth-service on the token claims. A path filter sees which files changed, not
+which contract broke.
 
 ## Further reading
 

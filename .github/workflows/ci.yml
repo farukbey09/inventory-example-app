@@ -7,8 +7,7 @@ on:
   pull_request:
   workflow_dispatch:
 
-# A new push to the same branch cancels the run already in flight: no point
-# finishing a build for a commit that has been replaced.
+# A new push to the same branch cancels the run already in flight.
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -17,41 +16,42 @@ permissions:
   contents: read
 
 jobs:
-  # Every module is tested on every push, with no path filtering. The services do
-  # not share code, but they do share contracts — auth-service parses
-  # user-service's responses, and product-service must agree with auth-service on
-  # the token claims. A filter sees which files changed, not which contract
-  # broke, so it would skip exactly the test that should have caught it.
   go:
-    name: go (${{ matrix.module }})
+    name: Go
     runs-on: ubuntu-latest
-    strategy:
-      # One failing module should not hide the state of the others.
-      fail-fast: false
-      matrix:
-        module:
-          - server/user-service
-          - server/auth-service
-          - server/product-service
-          - plugins/vault-plugin-secrets-apikey
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-go@v5
         with:
-          # Read the version from go.mod rather than pinning it in two places.
-          go-version-file: ${{ matrix.module }}/go.mod
-          cache-dependency-path: ${{ matrix.module }}/go.sum
+          go-version-file: server/user-service/go.mod
+          cache-dependency-path: |
+            server/*/go.sum
+            plugins/*/go.sum
 
-      - name: Format, vet and test
-        working-directory: ${{ matrix.module }}
-        run: make check
-
-      - name: Test under the race detector
-        working-directory: ${{ matrix.module }}
-        run: go test -race -count=1 ./...
+      # Each module is checked in turn rather than in four parallel jobs: they
+      # take seconds, and one log is easier to read than four. ::group:: keeps
+      # the output foldable per module.
+      - name: Vet, build and test every module
+        run: |
+          set -e
+          for module in server/user-service \
+                        server/auth-service \
+                        server/product-service \
+                        plugins/vault-plugin-secrets-apikey; do
+            echo "::group::$module"
+            (
+              cd "$module"
+              # Same target the Makefile runs locally: gofmt check, vet, tests.
+              make check
+              go build ./...
+              go test -race -count=1 ./...
+            )
+            echo "::endgroup::"
+          done
 
   web:
+    name: Web
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -65,46 +65,30 @@ jobs:
       - run: npm ci
         working-directory: web
 
-      # `npm run build` runs tsc --noEmit first, so a type error fails here.
+      # `npm run build` type-checks with tsc before bundling.
       - run: npm run build
         working-directory: web
 
-  helm:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: azure/setup-helm@v4
-
-      - run: helm lint deploy/helm/inventory
-
-      # Rendering catches template errors that lint does not.
-      - run: helm template inventory deploy/helm/inventory > /dev/null
-
-  # Builds every image on every push, which is what catches a Dockerfile that
-  # only works on the machine it was written on. Images are published only for
-  # tagged releases — there is nothing consuming a per-commit image.
-  docker:
-    name: docker (${{ matrix.image }})
+  # Packaging runs only after the code is known to be good. Building images from
+  # a commit whose tests failed would produce an artefact nobody should use.
+  package:
+    name: Package
+    needs: [go, web]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       # What lets GITHUB_TOKEN push to ghcr.io; no registry secret is needed.
       packages: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - image: user-service
-            context: server/user-service
-          - image: auth-service
-            context: server/auth-service
-          - image: product-service
-            context: server/product-service
-          - image: web
-            context: web
     steps:
       - uses: actions/checkout@v4
+
+      - uses: azure/setup-helm@v4
+
+      - name: Check the Helm chart
+        run: |
+          helm lint deploy/helm/inventory
+          # Rendering catches template errors that lint does not.
+          helm template inventory deploy/helm/inventory > /dev/null
 
       - uses: docker/setup-buildx-action@v3
 
@@ -116,22 +100,31 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{ github.repository }}/${{ matrix.image }}
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=sha,format=long
+      # Building every image on every push is what catches a Dockerfile that only
+      # works on the machine it was written on. They are pushed only for tagged
+      # releases — nothing consumes a per-commit image.
+      - name: Build images
+        run: |
+          set -e
+          build() {
+            echo "::group::$1"
+            docker build -t "inventory/$1:${GITHUB_SHA}" "$2"
+            echo "::endgroup::"
+          }
+          build user-service    server/user-service
+          build auth-service    server/auth-service
+          build product-service server/product-service
+          build web             web
 
-      - uses: docker/build-push-action@v6
-        with:
-          context: ${{ matrix.context }}
-          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          # Layer cache lives in the Actions cache, so an unchanged dependency
-          # layer is not rebuilt on every run.
-          cache-from: type=gha,scope=${{ matrix.image }}
-          cache-to: type=gha,scope=${{ matrix.image }},mode=max
+      - name: Publish images
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -e
+          version="${GITHUB_REF_NAME#v}"
+          for image in user-service auth-service product-service web; do
+            target="ghcr.io/${GITHUB_REPOSITORY}/${image}"
+            docker tag "inventory/${image}:${GITHUB_SHA}" "${target}:${version}"
+            docker tag "inventory/${image}:${GITHUB_SHA}" "${target}:latest"
+            docker push "${target}:${version}"
+            docker push "${target}:latest"
+          done
