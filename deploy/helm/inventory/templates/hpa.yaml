@@ -1,0 +1,42 @@
+{{/*
+A HorizontalPodAutoscaler for any service that asks for one.
+
+The HPA compares actual CPU usage against the pod's CPU *request*, so a service
+with no request cannot be scaled on CPU at all — that is the setting people most
+often forget when an HPA "does nothing".
+*/}}
+{{- range $name, $svc := .Values.services }}
+{{- if and $svc.autoscaling $svc.autoscaling.enabled }}
+{{- $ctx := dict "root" $ "name" $name }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "inventory.componentName" $ctx }}
+  labels:
+    {{- include "inventory.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $name }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "inventory.componentName" $ctx }}
+  minReplicas: {{ $svc.autoscaling.minReplicas }}
+  maxReplicas: {{ $svc.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ $svc.autoscaling.targetCPUUtilizationPercentage }}
+  behavior:
+    scaleUp:
+      # React quickly to load.
+      stabilizationWindowSeconds: 30
+    scaleDown:
+      # Retreat slowly: a brief dip in traffic should not remove capacity that is
+      # needed again a minute later (flapping).
+      stabilizationWindowSeconds: 300
+{{- end }}
+{{- end }}

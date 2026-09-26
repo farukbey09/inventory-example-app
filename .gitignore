@@ -1,0 +1,23 @@
+# Build output
+bin/
+dist/
+*.exe
+
+# Test output
+coverage.out
+coverage.html
+
+# Node
+node_modules/
+.vite/
+npm-debug.log*
+
+# Local configuration — .env.example is the tracked template
+.env
+.env.local
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
+*.swp

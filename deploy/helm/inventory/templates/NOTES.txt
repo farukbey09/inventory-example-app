@@ -1,0 +1,29 @@
+{{ .Chart.Name }} {{ .Chart.AppVersion }} deployed as release "{{ .Release.Name }}" in namespace {{ .Release.Namespace }}.
+
+Watch it come up:
+
+  kubectl -n {{ .Release.Namespace }} get pods -w
+
+{{ if .Values.ingress.enabled -}}
+Open the UI (kind forwards host port 8080 to the Ingress):
+
+  http://localhost:8080
+{{- else -}}
+The Ingress is disabled; reach the frontend with a port-forward:
+
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "inventory.componentName" (dict "root" . "name" "web") }} 8080:{{ .Values.services.web.port }}
+{{- end }}
+
+Useful while debugging:
+
+  kubectl -n {{ .Release.Namespace }} get events --sort-by=.lastTimestamp
+  kubectl -n {{ .Release.Namespace }} logs -l app.kubernetes.io/component=auth-service -f
+  kubectl -n {{ .Release.Namespace }} describe pod -l app.kubernetes.io/component=user-service
+
+{{ if not (eq .Values.secrets.jwtSecret "dev-only-secret-change-me-32-bytes!!") -}}
+{{- else -}}
+WARNING: the default development JWT secret is in use. Override it for anything
+that is not a local cluster:
+
+  helm upgrade {{ .Release.Name }} . --set secrets.jwtSecret=$(openssl rand -base64 32)
+{{- end }}

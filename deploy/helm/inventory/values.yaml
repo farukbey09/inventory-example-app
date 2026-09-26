@@ -1,0 +1,213 @@
+# Default values for the inventory chart.
+#
+# Overridden per environment with -f values-<env>.yaml; see values-dev.yaml for
+# the settings that suit a kind cluster.
+
+imagePullPolicy: IfNotPresent
+
+# Secrets the chart creates. In a real cluster these come from a secret manager
+# (and later from Vault) rather than from values — a value here ends up in
+# `helm get values`, which is not a safe place for a credential.
+secrets:
+  postgresPassword: change-me
+  # Must be at least 32 bytes: auth-service signs with it, product-service verifies.
+  jwtSecret: dev-only-secret-change-me-32-bytes!!
+
+postgres:
+  enabled: true
+  image: postgres:17-alpine
+  user: inventory
+  # One database per service inside one instance: the service boundary without
+  # the cost of three StatefulSets.
+  databases:
+    - users
+    - products
+  persistence:
+    enabled: true
+    size: 1Gi
+    # Empty means the cluster's default StorageClass (local-path on kind).
+    storageClass: ""
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
+
+# When enabled, services authenticate to Vault with their ServiceAccount and read
+# the signing key from it — so the key never appears in a pod spec or a Secret.
+# Disabled falls back to secrets.jwtSecret, which is what keeps docker compose and
+# `make run` working.
+vault:
+  enabled: true
+  address: http://vault.vault.svc:8200
+  role: inventory-app
+  kvMount: secret
+  secretPath: inventory/jwt
+  secretKey: signing_key
+
+# The ServiceAccount the Vault role is bound to. Changing this name means changing
+# bound_service_account_names on the Vault role too.
+serviceAccount:
+  create: true
+  name: inventory
+
+jwt:
+  ttl: 15m
+  issuer: auth-service
+  audience: inventory
+
+ingress:
+  enabled: true
+  className: nginx
+  # Empty host matches any, which is what makes http://localhost:8080 work on kind.
+  host: ""
+  annotations: {}
+
+# Every entry below becomes a Deployment, a Service and optionally an HPA. Values
+# in `env` are run through Helm's tpl, so they can reference other values.
+services:
+  user-service:
+    image: inventory/user-service
+    tag: dev
+    replicas: 2
+    port: 8080
+    # Adds an initContainer that blocks until Postgres accepts connections.
+    waitForPostgres: true
+    env:
+      - name: LOG_LEVEL
+        value: "{{ .Values.logLevel }}"
+      - name: HTTP_ADDR
+        value: ":8080"
+      # A DSN carries the password, so it lives in the Secret, not a ConfigMap.
+      - name: DATABASE_DSN
+        secretKey: dsn-users
+      - name: BCRYPT_COST
+        value: "12"
+      # Requests reach the browser through the Ingress on one origin, so no CORS.
+      - name: CORS_ALLOWED_ORIGIN
+        value: ""
+    resources:
+      requests:
+        cpu: 50m
+        memory: 32Mi
+      limits:
+        memory: 128Mi
+    autoscaling:
+      # This is where bcrypt actually runs, so this is the CPU-bound service and
+      # the one worth scaling on CPU. (auth-service only forwards the call and
+      # signs a token — both cheap.)
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 6
+      targetCPUUtilizationPercentage: 70
+
+  auth-service:
+    image: inventory/auth-service
+    tag: dev
+    replicas: 2
+    port: 8080
+    # Needs the HS256 key: from Vault when vault.enabled, from the Secret otherwise.
+    needsSigningKey: true
+    env:
+      - name: LOG_LEVEL
+        value: "{{ .Values.logLevel }}"
+      - name: HTTP_ADDR
+        value: ":8080"
+      - name: USER_SERVICE_BASE_URL
+        value: "http://{{ include \"inventory.fullname\" . }}-user-service:8080"
+      - name: JWT_TTL
+        value: "{{ .Values.jwt.ttl }}"
+      - name: JWT_ISSUER
+        value: "{{ .Values.jwt.issuer }}"
+      - name: JWT_AUDIENCE
+        value: "{{ .Values.jwt.audience }}"
+      - name: CORS_ALLOWED_ORIGIN
+        value: ""
+    resources:
+      requests:
+        cpu: 50m
+        memory: 32Mi
+      limits:
+        memory: 128Mi
+    autoscaling:
+      # Scaled for request throughput rather than CPU: the work here is waiting on
+      # user-service, so CPU stays low and this HPA rarely moves. It is kept to
+      # show the difference — a service that is I/O-bound needs a different signal
+      # (requests per second through a custom metric), not a lower CPU target.
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 4
+      targetCPUUtilizationPercentage: 70
+
+  product-service:
+    image: inventory/product-service
+    tag: dev
+    replicas: 2
+    port: 8080
+    needsSigningKey: true
+    waitForPostgres: true
+    env:
+      - name: LOG_LEVEL
+        value: "{{ .Values.logLevel }}"
+      - name: HTTP_ADDR
+        value: ":8080"
+      - name: DATABASE_DSN
+        secretKey: dsn-products
+      - name: JWT_ISSUER
+        value: "{{ .Values.jwt.issuer }}"
+      - name: JWT_AUDIENCE
+        value: "{{ .Values.jwt.audience }}"
+      - name: CORS_ALLOWED_ORIGIN
+        value: ""
+    resources:
+      requests:
+        cpu: 50m
+        memory: 32Mi
+      limits:
+        memory: 128Mi
+    autoscaling:
+      enabled: false
+
+  web:
+    image: inventory/web
+    tag: dev
+    replicas: 2
+    port: 8080
+    # nginx serves the SPA and proxies /api/* to the services. The config is
+    # mounted from a ConfigMap so the upstream names can be templated.
+    nginxConfig: true
+    probes:
+      # The nginx image has no /readyz; it answers /healthz from its own config.
+      livenessPath: /healthz
+      readinessPath: /healthz
+    resources:
+      requests:
+        cpu: 20m
+        memory: 16Mi
+      limits:
+        memory: 64Mi
+    autoscaling:
+      enabled: false
+
+logLevel: info
+
+# Probe defaults, overridable per service.
+probes:
+  livenessPath: /healthz
+  readinessPath: /readyz
+  # A generous startup allowance: the Go services connect to Postgres and run
+  # migrations before they are ready, and a tight liveness probe would restart
+  # them mid-migration.
+  startupFailureThreshold: 30
+  startupPeriodSeconds: 2
+
+# terminationGracePeriodSeconds must exceed each service's SHUTDOWN_TIMEOUT (15s),
+# otherwise Kubernetes SIGKILLs the pod mid-drain and graceful shutdown is
+# decorative.
+terminationGracePeriodSeconds: 30
+
+podAntiAffinity:
+  # Prefer, not require: on a two-worker cluster a hard rule would leave the
+  # third replica Pending forever.
+  enabled: true

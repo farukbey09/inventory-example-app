@@ -1,0 +1,216 @@
+{{/*
+One Deployment and one Service per entry in .Values.services.
+
+Writing four near-identical manifests would mean a fix applied three times and
+forgotten once. The loop keeps probe settings, security context and rollout
+strategy identical everywhere, with per-service values for the parts that differ.
+*/}}
+{{- range $name, $svc := .Values.services }}
+{{- $ctx := dict "root" $ "name" $name }}
+{{- $probes := merge (deepCopy (default (dict) $svc.probes)) $.Values.probes }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "inventory.componentName" $ctx }}
+  labels:
+    {{- include "inventory.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $name }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "inventory.selectorLabels" $ctx | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ $svc.port }}
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "inventory.componentName" $ctx }}
+  labels:
+    {{- include "inventory.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: {{ $name }}
+spec:
+  {{- if not (and $svc.autoscaling $svc.autoscaling.enabled) }}
+  # Omitted when an HPA owns this Deployment: leaving it set means every
+  # `helm upgrade` resets the replica count the autoscaler just chose.
+  replicas: {{ $svc.replicas }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "inventory.selectorLabels" $ctx | nindent 6 }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # Never drop below the current capacity during a rollout; add one pod, wait
+      # for it to pass readiness, then retire an old one.
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        {{- include "inventory.labels" $ | nindent 8 }}
+        {{- include "inventory.selectorLabels" $ctx | nindent 8 }}
+      annotations:
+        # Rolls the pods when the Secret or the nginx config changes. Without it a
+        # rotated credential would sit unused until something else caused a restart.
+        checksum/secrets: {{ $.Values.secrets | toYaml | sha256sum | trunc 16 }}
+        {{- if $svc.nginxConfig }}
+        checksum/nginx: {{ include (print $.Template.BasePath "/web-config.yaml") $ | sha256sum | trunc 16 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ $.Values.serviceAccount.name }}
+      terminationGracePeriodSeconds: {{ $.Values.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsNonRoot: true
+        {{- if not $svc.nginxConfig }}
+        # The distroless:nonroot images ship uid 65532. The nginx-unprivileged
+        # image uses 101, so it sets its own.
+        runAsUser: 65532
+        runAsGroup: 65532
+        {{- end }}
+      {{- if $.Values.podAntiAffinity.enabled }}
+      affinity:
+        podAntiAffinity:
+          # Prefer spreading replicas across nodes. A hard requirement would leave
+          # the third replica Pending forever on a two-worker cluster.
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "inventory.selectorLabels" $ctx | nindent 20 }}
+      {{- end }}
+      {{- if $svc.waitForPostgres }}
+      # Without this the container starts before the headless Service has DNS,
+      # burns its connection retries in ~30s, exits, and Kubernetes restarts it —
+      # so a healthy deployment still shows two restarts per pod and, with a
+      # slower database, would reach CrashLoopBackOff.
+      #
+      # Waiting in an initContainer keeps the failure where it belongs: the pod
+      # stays Init until its dependency is actually reachable.
+      initContainers:
+        - name: wait-for-postgres
+          image: {{ $.Values.postgres.image }}
+          imagePullPolicy: {{ $.Values.imagePullPolicy }}
+          command:
+            - sh
+            - -c
+            - |
+              until pg_isready -h {{ include "inventory.postgresService" $ }} -U {{ $.Values.postgres.user }}; do
+                echo "waiting for postgres"
+                sleep 2
+              done
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+      {{- end }}
+      containers:
+        - name: {{ $name }}
+          image: "{{ $svc.image }}:{{ $svc.tag }}"
+          imagePullPolicy: {{ $.Values.imagePullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ $svc.port }}
+          {{- with $svc.env }}
+          env:
+            {{- range . }}
+            - name: {{ .name }}
+              {{- if .secretKey }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "inventory.secretName" $ }}
+                  key: {{ .secretKey }}
+              {{- else }}
+              # tpl lets a value in values.yaml reference the release name.
+              value: {{ tpl (.value | toString) $ | quote }}
+              {{- end }}
+            {{- end }}
+
+            {{- if $svc.needsSigningKey }}
+            {{- if $.Values.vault.enabled }}
+            # With Vault the key is not here at all: the pod logs in with its
+            # ServiceAccount and reads it. What ships in the manifest is only the
+            # address of the Vault and the name of the role — neither is a secret.
+            - name: VAULT_ADDR
+              value: {{ $.Values.vault.address | quote }}
+            - name: VAULT_ROLE
+              value: {{ $.Values.vault.role | quote }}
+            - name: VAULT_KV_MOUNT
+              value: {{ $.Values.vault.kvMount | quote }}
+            - name: VAULT_SECRET_PATH
+              value: {{ $.Values.vault.secretPath | quote }}
+            - name: VAULT_SECRET_KEY
+              value: {{ $.Values.vault.secretKey | quote }}
+            {{- else }}
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "inventory.secretName" $ }}
+                  key: jwt-secret
+            {{- end }}
+            {{- end }}
+          {{- end }}
+
+          # Three probes, three different jobs:
+          #
+          #   startup   — gives the process time to connect to Postgres and run
+          #               migrations; while it runs, liveness is not evaluated, so
+          #               a slow start cannot be mistaken for a hang.
+          #   readiness — decides whether this pod receives traffic.
+          #   liveness  — decides whether to restart the container. It must not
+          #               check the database: a Postgres blip would then restart
+          #               every healthy pod in the Deployment.
+          startupProbe:
+            httpGet:
+              path: {{ $probes.readinessPath }}
+              port: http
+            periodSeconds: {{ $.Values.probes.startupPeriodSeconds }}
+            failureThreshold: {{ $.Values.probes.startupFailureThreshold }}
+          readinessProbe:
+            httpGet:
+              path: {{ $probes.readinessPath }}
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: {{ $probes.livenessPath }}
+              port: http
+            periodSeconds: 15
+            timeoutSeconds: 3
+            failureThreshold: 3
+
+          resources:
+            {{- toYaml $svc.resources | nindent 12 }}
+
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: {{ if $svc.nginxConfig }}false{{ else }}true{{ end }}
+            capabilities:
+              drop: ["ALL"]
+
+          {{- if $svc.nginxConfig }}
+          volumeMounts:
+            - name: nginx-config
+              mountPath: /etc/nginx/conf.d
+              readOnly: true
+          {{- end }}
+      {{- if $svc.nginxConfig }}
+      volumes:
+        - name: nginx-config
+          configMap:
+            name: {{ include "inventory.componentName" $ctx }}-nginx
+      {{- end }}
+{{- end }}

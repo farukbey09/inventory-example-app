@@ -1,0 +1,13 @@
+apiVersion: v2
+name: inventory
+description: Inventory system — three Go services, a React frontend and PostgreSQL
+type: application
+
+# version is the chart's own version; appVersion is what it deploys. They move
+# independently: a values-only fix bumps version, not appVersion.
+version: 0.1.0
+appVersion: "0.1.0"
+
+keywords:
+  - inventory
+  - microservices

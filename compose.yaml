@@ -1,0 +1,116 @@
+# Inventory — the whole system on one machine.
+#
+#   docker compose up -d --build     start everything
+#   docker compose logs -f auth-service
+#   docker compose down              stop, keep the data
+#   docker compose down -v           stop and throw the database away
+#
+# The frontend is served by nginx, which also proxies /api/* to the services. That
+# means the browser only ever talks to one origin — the same job the Kubernetes
+# Ingress will do later, and the reason CORS is not needed here.
+
+name: inventory
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: inventory
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-secret}
+      # The init config below creates the per-service databases; this one just
+      # gives the entrypoint something to connect to.
+      POSTGRES_DB: postgres
+    configs:
+      # The entrypoint runs anything in this directory on first start, .sql files
+      # included — so the databases are declared inline rather than in a script
+      # file that exists only to hold two statements.
+      - source: postgres-init
+        target: /docker-entrypoint-initdb.d/01-databases.sql
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    ports:
+      # Published so `psql` and `make run` work from the host.
+      - "55432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U inventory"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  user-service:
+    build: ./server/user-service
+    environment:
+      DATABASE_DSN: postgres://inventory:${POSTGRES_PASSWORD:-secret}@postgres:5432/users?sslmode=disable
+      HTTP_ADDR: ":8080"
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      BCRYPT_COST: ${BCRYPT_COST:-12}
+      # Requests arrive through nginx on the same origin, so no CORS headers are
+      # needed. Set this to http://localhost:5173 to run the Vite dev server
+      # against these containers.
+      CORS_ALLOWED_ORIGIN: ${CORS_ALLOWED_ORIGIN:-}
+    ports:
+      - "8081:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    # No healthcheck: the image is distroless, so there is no shell or curl to run
+    # one with. In Kubernetes the readiness probe does this over HTTP instead,
+    # which needs nothing inside the container.
+
+  auth-service:
+    build: ./server/auth-service
+    environment:
+      USER_SERVICE_BASE_URL: http://user-service:8080
+      JWT_SECRET: ${JWT_SECRET:-dev-only-secret-change-me-32-bytes!!}
+      JWT_TTL: ${JWT_TTL:-15m}
+      HTTP_ADDR: ":8080"
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      CORS_ALLOWED_ORIGIN: ${CORS_ALLOWED_ORIGIN:-}
+    ports:
+      - "8082:8080"
+    depends_on:
+      # Only "started", not "healthy": auth-service comes up fine without
+      # user-service and reports 503 on /readyz until it can reach it. Blocking
+      # startup on a dependency is what turns one slow service into a chain of
+      # them.
+      - user-service
+    restart: unless-stopped
+
+  product-service:
+    build: ./server/product-service
+    environment:
+      DATABASE_DSN: postgres://inventory:${POSTGRES_PASSWORD:-secret}@postgres:5432/products?sslmode=disable
+      # Must match auth-service: this service verifies the tokens it mints.
+      JWT_SECRET: ${JWT_SECRET:-dev-only-secret-change-me-32-bytes!!}
+      HTTP_ADDR: ":8080"
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      CORS_ALLOWED_ORIGIN: ${CORS_ALLOWED_ORIGIN:-}
+    ports:
+      - "8083:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  web:
+    build: ./web
+    ports:
+      - "3000:8080"
+    depends_on:
+      - auth-service
+      - product-service
+    restart: unless-stopped
+
+configs:
+  # One database per service inside one instance: the service boundary, without
+  # the cost of three database servers on a laptop. Runs only on first start,
+  # while the data volume is empty.
+  postgres-init:
+    content: |
+      CREATE DATABASE users;
+      CREATE DATABASE products;
+
+volumes:
+  postgres-data:

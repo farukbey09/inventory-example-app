@@ -1,0 +1,31 @@
+# kind cluster for the inventory stack.
+#
+#   kind create cluster --config deploy/kind/cluster.yaml
+#
+# Every node is a Docker container, so this costs nothing but RAM.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: inventory
+
+nodes:
+  - role: control-plane
+    # The Ingress controller is pinned to this node so its ports are predictable.
+    # ingress-nginx's kind manifest selects on this label.
+    labels:
+      ingress-ready: "true"
+    extraPortMappings:
+      # kind has no cloud LoadBalancer, so the Ingress is reached by forwarding
+      # host ports straight into the node. This is what makes
+      # http://localhost:8080 hit the Ingress from the host.
+      - containerPort: 80
+        hostPort: 8080
+        protocol: TCP
+      - containerPort: 443
+        hostPort: 8443
+        protocol: TCP
+
+  # Two workers, so pods actually spread across nodes: anti-affinity, drain and
+  # rescheduling become observable instead of theoretical. Drop to one if the
+  # machine is tight on memory.
+  - role: worker
+  - role: worker
